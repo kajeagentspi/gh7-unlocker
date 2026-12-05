@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gh7-unlocker"
+version = "1.0.0"
+description = "Lumix DC-GH7 (FW 1.8) volatile-DRAM Perfect Lenses patcher (macOS, Linux, Termux)"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.8"
+dependencies = []
+
+[project.scripts]
+gh7-perfect-lenses = "gh7_unlocker.perfect_lenses:main"
+
+[tool.setuptools.packages.find]
+include = ["gh7_unlocker*"]

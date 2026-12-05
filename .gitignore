@@ -1,0 +1,13 @@
+# macOS / Python
+.DS_Store
+__pycache__/
+*.pyc
+*.egg-info/
+build/
+dist/
+
+# Local proprietary firmware or private files (never commit)
+firmware/
+*.pt
+*.pth
+*.bin
