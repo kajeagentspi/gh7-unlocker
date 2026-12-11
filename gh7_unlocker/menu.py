@@ -3,16 +3,55 @@
 Interactive Terminal TUI for Lumix DC-GH7 (FW 1.8) Unlocker.
 
 Works on macOS, Linux/Ubuntu, and Android Termux (`termux-usb -r -e`).
-Runs selected modules over ONE persistent libusb handle.
+Runs selected modules over ONE persistent libusb handle using the 1 KiB
+OP 0x5C USB Bulk-DMA Accelerator by default.
 """
 
 import argparse
-import curses
+try:
+    import curses
+except ImportError:
+    curses = None
 from pathlib import Path
 import sys
+import time
 
-from . import custom_ai, perfect_lenses, video_modes
+from . import af as af_mod, custom_ai, stabilization, video_modes
 from .usb import Cam, GH7_SERVICE_PID, LumixUSB, PANASONIC_VID, USBError, is_usb_fd
+
+
+def detect_installed_state(cam):
+    """Return strict stabilization hook status: stock | installed | partial."""
+    return stabilization.detect_installed_state(cam)
+
+
+def probe_usb_and_stab_status(usb_fd=None):
+    """Return (connected: bool, message: str, stab_badge: str | None)."""
+    try:
+        with LumixUSB(vid=PANASONIC_VID, pid=GH7_SERVICE_PID, fd=usb_fd) as link:
+            msg = (
+                f"Termux USB fd={usb_fd} ready"
+                if usb_fd is not None
+                else f"GH7 Service Mode ({PANASONIC_VID:04X}:{GH7_SERVICE_PID:04X}) connected"
+            )
+            try:
+                cam = Cam(link, replug_prompt=False)
+                cam.verify_target()
+                st = detect_installed_state(cam)
+                state = st["state"]
+                if state == "installed":
+                    badge = f"[STAB ACTIVE: {st['stab_mode']}]"
+                elif state == "partial":
+                    badge = "[PARTIAL — REVERT RECOMMENDED]"
+                else:
+                    badge = "[STOCK]"
+                return True, msg, badge
+            except Exception:
+                return True, msg, None
+    except SystemExit as e:
+        return False, str(e), None
+    except USBError:
+        return False, f"Camera not detected ({PANASONIC_VID:04X}:{GH7_SERVICE_PID:04X} not found)", None
 
 
 def check_usb_status(usb_fd=None):
@@ -28,95 +67,99 @@ def check_usb_status(usb_fd=None):
         return False, f"Camera not detected ({PANASONIC_VID:04X}:{GH7_SERVICE_PID:04X} not found)"
 
 
-def build_features():
+def build_features(no_fast=False):
     feats = [
         {
-            "id": "all_lenses",
-            "section": "PERFECT LENSES",
-            "title": "All Lens Mods",
-            "desc": "Select / deselect all lens, stabilization, and AF mods below",
+            "id": "stabilization",
+            "section": "STABILIZATION",
+            "title": "MFT Sync IS & Body IBIS (Olympus / OM System Lenses)",
+            "desc": "Live lens IS probe + 15B/17B 0x6009 Sync IS + extended IBIS curve + 0% ratio floor",
             "details": (
-                "All Lens Mods (48 atomic hooks total):\n"
-                "  Installs all 4 Perfect Lenses modules together in one tear-free ARM64 EL1 pass\n"
-                "  into volatile DRAM. Power-cycling / pulling the battery restores stock FW 1.8."
+                "MFT Sync IS & Body IBIS Interoperability (22 atomic hooks / 23 PATCH_TABLE slots, lens-agnostic):\n"
+                "  - Queries mounted Sync IS lenses live via 0xC1 0x02 0x01 0x1A (per-zoom OIS stroke table,\n"
+                "    d2 divisor, capability flags) and 0xC1 0x02 0x02 0x02 (Gen 1 15B 0x0D vs Gen 2+ 17B 0x1D).\n"
+                "  - Computes focal-length-interpolated HPF & d2-scaled integrators, Movie pan/S1 fix,\n"
+                "    mount-bound 3B Park, and continuous 0% Dual IS ratio floor.\n"
+                "  - Applies extended body IBIS stroke curve (up to 12184 um Stills / 11834 um Movie) for\n"
+                "    OM Sync IS & OM non-OIS lenses, plus sensor-fusion drift cancellation.\n"
+                "  - Uncheck & Apply (or choose Revert Stabilization) to Park and cleanly restore stock."
+            ),
+            "indent": 0,
+            "enabled": True,
+        },
+        {
+            "id": "all_af",
+            "section": "AUTOFOCUS",
+            "title": "All Autofocus Mods (Critically Damped Default)",
+            "desc": "Select / deselect default non-Panasonic AF & Video AF mods below",
+            "details": (
+                "All Autofocus Mods (10 default atomic hooks; +11 --vcm2x, +10 Aggressive AF):\n"
+                "  Decoupled from Stabilization — installs and reverts ONLY AF hooks."
             ),
             "is_group": True,
             "indent": 0,
             "enabled": True,
         },
         {
-            "id": "sync_is",
-            "section": "PERFECT LENSES",
-            "title": "OM System / Olympus Sync IS",
-            "desc": "Auto Sync IS + dynamic OIS stroke + 5-axis Dual IS + DUAL2 icon",
-            "details": (
-                "OM System / Olympus Sync IS (16 hooks):\n"
-                "  - Auto-detects Sync IS lenses, runs the 0x6009 / cmd#0x3b handshake, computes dynamic\n"
-                "    OIS stroke from focal length, enables 5-axis IBIS + OIS + Live View Dual IS mode 6,\n"
-                "    shows the DUAL2 EVF/LCD icon, and cleans up cleanly on lens hot-swap."
-            ),
-            "parent": "all_lenses",
-            "indent": 2,
-            "enabled": True,
-        },
-        {
             "id": "af",
-            "section": "PERFECT LENSES",
-            "title": "Non-Panasonic AF / VCM / PDAF",
-            "desc": "40-150 PRO 2x VCM + mid-flight PDAF + Mode 2 + Sigma >60fps",
+            "section": "AUTOFOCUS",
+            "title": "Non-Panasonic AF / PDAF / Damping (Anti-Hunt)",
+            "desc": "Mid-flight PDAF + CAVE_AF_DAMP (w6=70, 2.6x faster, 0% OS) + Sigma >60fps",
             "details": (
-                "Non-Panasonic AF / VCM / PDAF (29 hooks):\n"
+                "Non-Panasonic AF / PDAF / Damping (9 hooks, Critically Damped Default):\n"
                 "  - Disables the 14-lens Olympus PRO start-stop busy-wait so PDAF can re-target mid-flight.\n"
-                "  - Doubles (2.00x) dual-VCM focus speed on the Olympus 40-150mm f/2.8 PRO (bare + TCs).\n"
-                "  - Unlocks full 5-step PDAF scan, predictive jump, Mode 2 PDAF (incl. 25mm f/1.2 PRO),\n"
-                "    and the direct 12ms PDAF latency path.\n"
-                "  - Unlocks AF-C fast-track, removes step clamps (7-14 PRO / 14-42 EZ), and enables\n"
-                "    >60fps AF for Sigma lenses."
+                "  - Adds CAVE_AF_DAMP (w6=70 -> 28% per-frame gain at 60fps vs 6.4% stock) for non-Pana\n"
+                "    lenses in Movie AF, achieving ~2.6x faster lock (450ms vs 1168ms) with 0.0% overshoot.\n"
+                "  - Keeps stock 1x lens max speed (11-hook VCM2x is opt-in via --vcm2x CLI).\n"
+                "  - Enables Mode 2 PDAF on 25mm f/1.2 PRO, AF-C fast-track (Sigma + 7-14 PRO / 14-42 EZ),\n"
+                "    step-clamp relaxation (7-14 PRO / 14-42 EZ), and >60fps AF for Sigma lenses."
             ),
-            "parent": "all_lenses",
-            "indent": 2,
-            "enabled": True,
-        },
-        {
-            "id": "ibis",
-            "section": "PERFECT LENSES",
-            "title": "Non-Panasonic IBIS (1400um + Curve)",
-            "desc": "Unlock 1400um slow-shutter IBIS + 70-150mm curve on non-Pana lenses",
-            "details": (
-                "Non-Panasonic IBIS (2 hooks):\n"
-                "  - Stock GH7 gates out the slow-shutter IBIS stroke booster (600 -> 1400um) whenever\n"
-                "    maker_id != Panasonic, and forces Olympus (maker_id == 0) onto a 500-700mm fallback curve.\n"
-                "  - NOPs both gates so non-Panasonic / non-OIS lenses get full 1400um IBIS travel\n"
-                "    and the proper 70-150mm / live ratio curve."
-            ),
-            "parent": "all_lenses",
+            "parent": "all_af",
             "indent": 2,
             "enabled": True,
         },
         {
             "id": "af_video",
-            "section": "PERFECT LENSES",
-            "title": "Non-Panasonic Video AF Speed Unlock",
-            "desc": "Lift 4.5% Movie AF VCM ceiling (uncheck for quieter stock cap)",
+            "section": "AUTOFOCUS",
+            "title": "Non-Panasonic Video AF Speed (CAVE_VIDEO_SPD)",
+            "desc": "0=uncapped pass-through (40-150 PRO) + lifts capped lenses to 37.5%",
             "details": (
-                "Non-Panasonic Video AF Speed Unlock (1 hook):\n"
-                "  - In Movie AF, GH7 caps non-Panasonic VCM speed via cap[3] & 0x3F (only 4.5% on 40-150 PRO).\n"
-                "  - Checked: bypasses that ceiling for full-speed Movie AF (Movie AF Speed -5..+3 still damps).\n"
-                "  - Unchecked: keeps the stock 4.5% cap if full-speed VCM noise is audible on mic."
+                "Non-Panasonic Video AF Speed (1 hook + CAVE_VIDEO_SPD):\n"
+                "  - Checked: passes through 0=uncapped stock lenses (such as 40-150mm f/2.8 PRO)\n"
+                "    without throttling, while lifting non-zero stock video caps (e.g. 4.5%) to a\n"
+                "    smooth 37.5% of 1x base stills max VCM speed. Leaves Panasonic lenses untouched.\n"
+                "  - Unchecked: keeps stock Movie AF VCM limits."
             ),
-            "parent": "all_lenses",
+            "parent": "all_af",
             "indent": 2,
             "enabled": True,
         },
         {
+            "id": "af_aggressive",
+            "section": "AUTOFOCUS",
+            "title": "Aggressive AF Overrides (Raw Mode 2 + DFD Scan)",
+            "desc": "OFF recommended — raw Mode 2, PredJump + 7 CDAF/DFD peak-overshoot hooks",
+            "details": (
+                "Aggressive AF Overrides (10 hooks, OFF by default):\n"
+                "  - Enables un-damped Mode 2 (0x11D9D25E8), Mode 3->2 force, PredJump\n"
+                "    (0x11D9DA468), plus 7 CDAF/DFD peak-overshoot scan hooks (Step2x, PeakAF,\n"
+                "    Cont 1/2/3, and 0x11D9DBB54 State 0x0C override).\n"
+                "  - Can cause overshoot and telephoto blur/unblur hunting (e.g. 40-150 f/2.8, 300 f/4)."
+            ),
+            "indent": 2,
+            "enabled": False,
+        },
+        {
             "id": "all_video",
             "section": "RECORDING RESOLUTIONS",
-            "title": "All Video Modes",
-            "desc": "Select / deselect all 5.1K 3:2 & 5.4K 16:9 frame rates below",
+            "title": "All Video Modes (5.1K + 5.4K + Standalone Open Gate)",
+            "desc": "Select / deselect all 15 standalone MOV recording entries below",
             "details": (
-                "All Video Modes:\n"
+                "All Video Modes (15 Standalone Entries, Opt-In):\n"
                 "  Adds standalone 10-bit 4:2:0 LongGOP HEVC entries at the top of MOV Rec Quality\n"
-                "  without overwriting stock 5.7K or 5.8K modes. Survives warm reboot until battery pull."
+                "  without overwriting stock 5.7K or 5.8K 29.97p modes. Survives warm reboot.\n"
+                "  Known issue: stock 5.7K 60p may fail to stop recording when all 15 modes are\n"
+                "  installed together (pulling the battery restores stock FW 1.8 cleanly)."
             ),
             "is_group": True,
             "indent": 0,
@@ -124,32 +167,63 @@ def build_features():
         },
     ]
 
+    group_info = {
+        "5k1": ("5088x3392 3:2", "Standalone QID"),
+        "5k4": ("5376x3024 16:9", "Standalone QID"),
+        "og":  ("Open Gate 4:3", "Standalone QID, keeps stock 5.8K 29.97p intact"),
+    }
     for m in video_modes.MODE_SPECS:
-        is_5k1 = m["group"] == "5k1"
-        res_desc = "5088x3392 3:2" if is_5k1 else "5376x3024 Native 16:9"
-        drv_note = " (extends sensor drive 9)" if m["needs_drv9"] else " (zero sensor mod)"
+        res_desc, slot_note = group_info[m["group"]]
+        drv_note = " (extends sensor drv 9)" if m["needs_drv9"] else ""
         feats.append({
             "id": f"vmode:{m['key']}",
             "mode_key": m["key"],
             "section": "RECORDING RESOLUTIONS",
             "title": f"{m['label']}  [{m['freq_name']}]",
-            "desc": f"{res_desc}, 10-bit HEVC{drv_note}",
+            "desc": f"{res_desc}, {slot_note}{drv_note}",
             "details": (
                 f"{m['label']} ({res_desc}):\n"
                 f"  - System frequency: {m['freq_name']}\n"
-                f"  - Slot QID: 0x{m['qid']:04x}{drv_note}\n"
-                "  - Appears at the top of MOV -> Rec Quality when camera matches its frequency."
+                f"  - Standalone slot QID: 0x{m['qid']:04x} ({slot_note}{drv_note})\n"
+                "  - Appears in MOV -> Rec Quality as a standalone recording entry."
             ),
             "parent": "all_video",
             "indent": 2,
             "compact": True,
-            "enabled": m["key"] in ("5k1-59p", "5k4-59p"),
+            "enabled": False,
         })
 
     feats += [
         {
+            "id": "fast_mode",
+            "section": "OPTIONS",
+            "title": "OP 0x5C 1 KiB USB Bulk-DMA Accelerator",
+            "desc": "Fast bulk read/write transfer (cleanly restores stock OP 0x5C on exit)",
+            "details": (
+                "OP 0x5C 1 KiB USB Bulk-DMA Accelerator:\n"
+                "  - Installs a temporary 112B ARM64 helper at 0x11DC69E00 for 1 KiB reads & writes.\n"
+                "  - Cuts full patch transfer from minutes down to ~1-2 seconds.\n"
+                "  - Automatically restores stock OP 0x5C handler & zeros 0x11DC69E00 before exit."
+            ),
+            "indent": 0,
+            "enabled": not no_fast,
+        },
+        {
+            "id": "verify",
+            "section": "OPTIONS",
+            "title": "Full Readback Verify",
+            "desc": "Read back every written halfword after applying",
+            "details": (
+                "Full Readback Verify:\n"
+                "  - Unchecked (default): trusts each write's checksummed status=0x00 ACK.\n"
+                "  - Checked: reads back every written halfword after applying."
+            ),
+            "indent": 0,
+            "enabled": False,
+        },
+        {
             "id": "custom_ai",
-            "section": "SUPER EXPERIMENTAL",
+            "section": "EXPERIMENTAL",
             "title": "Custom Human AI AF (Options 3 & 4)  [EXPERIMENTAL]",
             "desc": "Eye/Face/Body & Eye/Face/Head via GH7_AI.NB on card root + 1.44MB RAM cache",
             "details": (
@@ -158,33 +232,6 @@ def build_features():
                 "    Target Parts (Human) and the AF Mode Quick-Picker.\n"
                 "  - Loads GH7_AI.NB from B:\\GH7_AI.NB (fallback A:\\GH7_AI.NB) once into RAM cache\n"
                 "    with live [RAM OK] status text. Survives warm reboots until battery pull."
-            ),
-            "indent": 0,
-            "enabled": False,
-        },
-        {
-            "id": "og_3k3_60p",
-            "section": "SUPER EXPERIMENTAL",
-            "title": "3.3K 4:3 Open Gate 59.94p  [EXPERIMENTAL]",
-            "desc": "3328x2496 zero-crop oversampled (replaces 5.8K 29.97p; has split-line bug)",
-            "details": (
-                "3.3K 4:3 Open Gate 59.94p [SUPER EXPERIMENTAL]:\n"
-                "  - 100% uncropped full 4:3 sensor (5760x4320) downscaled to 3328x2496 @ 59.94p.\n"
-                "  - KNOWN BUG: Currently shows a split line in recorded video.\n"
-                "  - Uses the native FULL 5.8K 4:3 29.97p menu slot (select 5.8K 4:3 29.97p to shoot)."
-            ),
-            "indent": 0,
-            "enabled": False,
-        },
-        {
-            "id": "verify",
-            "section": "OPTIONS",
-            "title": "Full Cold-Cave Readback Verify",
-            "desc": "Read back every written halfword before trigger (~2x USB traffic)",
-            "details": (
-                "Full Cold-Cave Readback Verify:\n"
-                "  - Unchecked (default): trusts each write's checksummed status=0x00 ACK.\n"
-                "  - Checked: reads back every written halfword before flipping the trigger (~2x USB ops)."
             ),
             "indent": 0,
             "enabled": False,
@@ -235,62 +282,118 @@ def show_feature_guide(feat=None):
         else:
             print(
                 "GH7 Unlocker — Feature Guide (Volatile DRAM Only; battery pull restores stock)\n\n"
-                "  - OM Sync IS: Dual IS + dynamic OIS stroke + DUAL2 icon.\n"
-                "  - Non-Panasonic AF/VCM/PDAF: 40-150 PRO 2x VCM + Mode 2 PDAF + Sigma >60fps.\n"
-                "  - Non-Panasonic IBIS: 1400um slow-shutter stroke + 70-150mm curve.\n"
-                "  - Video AF Ceiling: Lift 4.5% Movie AF speed cap.\n"
-                "  - Video Modes: 5.1K 3:2 & 5.4K 16:9 Native (pick per frame rate)."
+                "  - MFT Sync IS & Body IBIS: Live lens IS capability probe + 15B/17B 0x6009 Sync IS\n"
+                "    + focal-length HPF/integrators + extended body IBIS curve + 0% ratio floor + Sensor Fusion.\n"
+                "  - Non-Panasonic AF/PDAF: Mid-flight Retarget=0 + CAVE_AF_DAMP (w6=70) + Mode 2 PDAF + Sigma >60fps.\n"
+                "  - Video AF Ceiling: Lift 4.5% Movie AF speed cap (37.5% base max; 0=uncapped pass-through).\n"
+                "  - Video Modes: 15 standalone modes (5.1K 3:2, 5.4K 16:9, Open Gate 4:3)."
             )
     print("=" * 68)
     input("\nPress Enter to return to menu...")
 
 
-def apply_selected(features, usb_fd=None):
+def _apply_on_cam(cam, features):
     sel = {f["id"]: f["enabled"] for f in features}
-    sync_is = bool(sel.get("sync_is"))
-    af = bool(sel.get("af"))
-    ibis = bool(sel.get("ibis"))
-    af_video = bool(sel.get("af_video"))
-    want_lenses = sync_is or af or ibis or af_video
+    want_stab = bool(sel.get("stabilization"))
 
-    video_keys = {f["mode_key"] for f in features if f.get("mode_key") and f["enabled"]}
-    include_3k3_og = bool(sel.get("og_3k3_60p"))
+    af = bool(sel.get("af"))
+    af_video = bool(sel.get("af_video"))
+    af_aggressive = bool(sel.get("af_aggressive"))
+    want_af = af or af_video or af_aggressive
+
+    video_keys = [f["mode_key"] for f in features if f.get("mode_key") and f["enabled"]]
     want_custom_ai = bool(sel.get("custom_ai"))
     verify = bool(sel.get("verify"))
 
-    if not want_lenses and not video_keys and not include_3k3_og and not want_custom_ai:
-        print("\nNo mods selected! Toggle at least one mod with [Space] first.")
-        return 1
+    stab_st = detect_installed_state(cam)
+    state = stab_st["state"]
+    need_stab_revert = (not want_stab) and (state == "installed")
+
+    if not want_stab and state == "partial":
+        print(
+            "\n[WARN] [PARTIAL — REVERT RECOMMENDED] Partial stabilization hooks detected "
+            f"({len(stab_st['mismatched'])} non-stock entries: {stab_st['mismatched'][:5]}).\n"
+            "       Not treating partial state as cleanly installed — use 'Revert Stabilization to Stock'\n"
+            "       or run `python3 -m gh7_unlocker.stabilization --revert` to restore stock cleanly."
+        )
+        if not want_af and not video_keys and not want_custom_ai:
+            return 1
+
+    if not want_stab and not need_stab_revert and not want_af and not video_keys and not want_custom_ai:
+        print("\nNo mods selected (stabilization is already stock FW 1.8).")
+        return 0
+
+    rc = 0
+    if want_stab:
+        rc = stabilization.run_apply(
+            cam,
+            verify=verify,
+            stab_mode="full",
+            proto="auto",
+            gen1_body_stroke="max",
+            sensor_fusion=True,
+        )
+    elif need_stab_revert:
+        print(f"\nStabilization deselected while {state} — parking lens and reverting to stock...")
+        rc = stabilization.run_revert(cam, verify=verify)
+
+    if rc == 0 and want_af:
+        if want_stab or need_stab_revert:
+            print()
+        rc = af_mod.run_apply(
+            cam,
+            verify=verify,
+            af=af,
+            af_video=af_video,
+            af_aggressive=af_aggressive,
+        )
+    if rc == 0 and video_keys:
+        print()
+        rc = video_modes.run_apply(
+            cam,
+            video_keys,
+            verify=verify,
+        )
+    if rc == 0 and want_custom_ai:
+        print()
+        rc = custom_ai.run_apply(cam, verify=verify)
+    return rc
+
+
+def apply_selected(features, usb_fd=None, cam_override=None):
+    sel = {f["id"]: f["enabled"] for f in features}
+    use_fast = bool(sel.get("fast_mode", True))
+    t_start = time.monotonic()
+
+    if cam_override is not None:
+        return _apply_on_cam(cam_override, features)
 
     with LumixUSB(fd=usb_fd) as link:
         cam = Cam(link)
-        cam.detect_wide(sorted({va & ~3 for va in perfect_lenses.anchor_vas()})[:6])
-        rc = 0
-        if want_lenses:
-            rc = perfect_lenses.run_apply(
-                cam,
-                verify=verify,
-                sync_is=sync_is,
-                af=af,
-                af_video=af_video,
-                ibis=ibis,
-            )
-        if rc == 0 and (video_keys or include_3k3_og):
-            print()
-            rc = video_modes.run_apply(
-                cam,
-                video_keys,
-                include_3k3_og=include_3k3_og,
-                verify=verify,
-            )
-        if rc == 0 and want_custom_ai:
-            print()
-            rc = custom_ai.run_apply(cam, verify=verify)
-        print(
-            f"[USB stats: reads={cam.stats['reads']}, writes={cam.stats['writes']}, "
-            f"retries={cam.stats['retries']}, wide={cam.wide}]"
-        )
+        cam.verify_target()
+        if not use_fast:
+            cam.detect_wide(sorted({va & ~3 for va in stabilization.anchor_vas()})[:6])
+        with cam.fast_mode(enabled=use_fast):
+            rc = _apply_on_cam(cam, features)
+        dt = time.monotonic() - t_start
+        print(f"[Done in {dt:.2f}s | USB stats: {cam.stats}, wide={cam.wide}]")
         return rc
+
+
+def revert_stabilization_action(features, usb_fd=None, cam_override=None):
+    """Explicit full stabilization revert (also clears PARTIAL states)."""
+    sel = {f["id"]: f["enabled"] for f in features}
+    use_fast = bool(sel.get("fast_mode", True))
+    verify = bool(sel.get("verify"))
+    if cam_override is not None:
+        return stabilization.run_revert(cam_override, verify=verify)
+    with LumixUSB(fd=usb_fd) as link:
+        cam = Cam(link)
+        cam.verify_target()
+        if not use_fast:
+            cam.detect_wide(sorted({va & ~3 for va in stabilization.anchor_vas()})[:6])
+        with cam.fast_mode(enabled=use_fast):
+            return stabilization.run_revert(cam, verify=verify)
 
 
 def run_tui(stdscr, features, usb_fd=None):
@@ -306,14 +409,15 @@ def run_tui(stdscr, features, usb_fd=None):
 
     actions = [
         ("apply", ">>> Apply Selected Patches <<<"),
+        ("revert_stab", "Revert Stabilization to Stock FW 1.8"),
         ("guide", "View Feature Guide (What each patch does)"),
-        ("refresh", "Refresh USB Connection"),
+        ("refresh", "Refresh USB & Hook Status"),
         ("quit", "Quit"),
     ]
     total_rows = len(features) + len(actions)
     cursor = 0
     scroll = 0
-    connected, status_msg = check_usb_status(usb_fd)
+    connected, status_msg, stab_badge = probe_usb_and_stab_status(usb_fd)
 
     while True:
         stdscr.erase()
@@ -329,10 +433,10 @@ def run_tui(stdscr, features, usb_fd=None):
         safe_add(0, 1, "LUMIX DC-GH7 (FW 1.8) — PATCHER", curses.color_pair(1) | curses.A_BOLD)
         safe_add(1, 1, "=" * min(70, max(10, w - 2)), curses.color_pair(1))
         c_attr = (curses.color_pair(2) if connected else curses.color_pair(3)) | curses.A_BOLD
-        safe_add(2, 1, f"USB Status: {status_msg}", c_attr)
+        badge_txt = f"  {stab_badge}" if stab_badge else ""
+        safe_add(2, 1, f"USB Status: {status_msg}{badge_txt}", c_attr)
         safe_add(3, 1, "Controls: [Up/Down] Move  [Space] Toggle  [Enter/p] Apply  [?] Explain  [q] Quit", curses.color_pair(6))
 
-        # Build virtual lines for scrollable body
         vlines = []
         row_bounds = {}
         last_sec = None
@@ -352,7 +456,7 @@ def run_tui(stdscr, features, usb_fd=None):
             else:
                 attr = curses.color_pair(6)
             start_l = len(vlines)
-            vlines.append((idx, 3 + ind, line.ljust(min(52, max(20, w - 6 - ind))), attr))
+            vlines.append((idx, 3 + ind, line.ljust(min(56, max(20, w - 6 - ind))), attr))
             if not feat.get("compact"):
                 vlines.append((None, 8 + ind, feat["desc"], curses.color_pair(6)))
             row_bounds[idx] = (start_l, len(vlines) - 1)
@@ -386,7 +490,6 @@ def run_tui(stdscr, features, usb_fd=None):
             _, x, text, attr = vlines[li]
             safe_add(body_top + vy, x, text, attr)
 
-        # Footer hint for highlighted item
         if cursor < len(features):
             safe_add(h - 1, 1, f"Info: {features[cursor]['desc']}", curses.color_pair(1))
 
@@ -423,7 +526,18 @@ def run_tui(stdscr, features, usb_fd=None):
                 curses.reset_prog_mode()
                 continue
             if act == "refresh":
-                connected, status_msg = check_usb_status(usb_fd)
+                connected, status_msg, stab_badge = probe_usb_and_stab_status(usb_fd)
+                continue
+            if act == "revert_stab":
+                curses.def_prog_mode()
+                curses.endwin()
+                try:
+                    revert_stabilization_action(features, usb_fd=usb_fd)
+                except Exception as e:
+                    print(f"\nERROR: {e}", file=sys.stderr)
+                input("\nPress Enter to return to menu...")
+                curses.reset_prog_mode()
+                connected, status_msg, stab_badge = probe_usb_and_stab_status(usb_fd)
                 continue
             if act == "apply":
                 curses.def_prog_mode()
@@ -434,20 +548,22 @@ def run_tui(stdscr, features, usb_fd=None):
                     print(f"\nERROR: {e}", file=sys.stderr)
                 input("\nPress Enter to return to menu...")
                 curses.reset_prog_mode()
-                connected, status_msg = check_usb_status(usb_fd)
+                connected, status_msg, stab_badge = probe_usb_and_stab_status(usb_fd)
 
 
 def run_fallback_menu(features, usb_fd=None):
     """Simple numbered menu when curses/TTY is unavailable."""
     while True:
-        connected, status_msg = check_usb_status(usb_fd)
+        connected, status_msg, stab_badge = probe_usb_and_stab_status(usb_fd)
         print("\n=== LUMIX DC-GH7 (FW 1.8) — PATCHER ===")
-        print(f"USB Status: {status_msg}\n")
+        badge_txt = f"  {stab_badge}" if stab_badge else ""
+        print(f"USB Status: {status_msg}{badge_txt}\n")
         for i, feat in enumerate(features, 1):
             ind = " " * feat.get("indent", 0)
             chk = checkbox_glyph(features, feat)
             print(f"  [{i:2d}] {ind}{chk} {feat['title']}")
         print("\n  [a] Apply Selected Patches")
+        print("  [r] Revert Stabilization to Stock FW 1.8")
         print("  [?] View Feature Guide")
         print("  [q] Quit")
         choice = input("\nSelect option: ").strip().lower()
@@ -455,6 +571,9 @@ def run_fallback_menu(features, usb_fd=None):
             return
         if choice in ("?", "i"):
             show_feature_guide()
+            continue
+        if choice == "r":
+            revert_stabilization_action(features, usb_fd=usb_fd)
             continue
         if choice == "a":
             apply_selected(features, usb_fd=usb_fd)
@@ -467,6 +586,7 @@ def run_fallback_menu(features, usb_fd=None):
 
 def main():
     ap = argparse.ArgumentParser(description="Lumix DC-GH7 (FW 1.8) Interactive Patcher")
+    ap.add_argument("--no-fast", action="store_true", help="Disable 1 KiB OP 0x5C USB bulk-DMA accelerator")
     ap.add_argument("--fd", type=int, default=None, help="USB file descriptor (Termux termux-usb)")
     ap.add_argument("termux_fd", nargs="?", type=int, default=None, help=argparse.SUPPRESS)
     args = ap.parse_args()
@@ -475,8 +595,8 @@ def main():
     if usb_fd is None and args.termux_fd is not None and is_usb_fd(args.termux_fd):
         usb_fd = args.termux_fd
 
-    features = build_features()
-    if sys.stdin.isatty() and sys.stdout.isatty():
+    features = build_features(no_fast=args.no_fast)
+    if curses is not None and sys.stdin.isatty() and sys.stdout.isatty():
         try:
             curses.wrapper(run_tui, features, usb_fd)
             return

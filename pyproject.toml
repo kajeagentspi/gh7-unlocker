@@ -5,14 +5,20 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "gh7-unlocker"
 version = "1.0.0"
-description = "Lumix DC-GH7 (FW 1.8) volatile-DRAM Perfect Lenses patcher (macOS, Linux, Termux)"
+description = "Lumix DC-GH7 (FW 1.8) volatile-DRAM interoperability tool: MFT Sync IS & IBIS, Autofocus, Standalone Video Modes, and Custom AI AF"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.8"
-dependencies = []
+dependencies = [
+    "pyusb",
+    "libusb-package",
+]
 
 [project.scripts]
-gh7-perfect-lenses = "gh7_unlocker.perfect_lenses:main"
+gh7-unlocker = "gh7_unlocker.menu:main"
+gh7-stabilization = "gh7_unlocker.stabilization:main"
+gh7-af = "gh7_unlocker.af:main"
+gh7-video-modes = "gh7_unlocker.video_modes:main"
 
 [tool.setuptools.packages.find]
 include = ["gh7_unlocker*"]

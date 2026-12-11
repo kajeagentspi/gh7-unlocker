@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""
+r"""
 Lumix DC-GH7 (FW 1.8) — Custom Human AI AF Menu Options (Options 3 & 4)
 
 Pure Python 3 module using gh7_unlocker.usb.Cam over a single USB handle.
@@ -19,7 +19,7 @@ from .usb import Cam, LumixUSB, is_usb_fd
 DRAM_BASE = 0x400000000
 VA_TO_PA = 0x300000000
 # =============================================================================
-# Conflict-Free Verified Executable .text Zero Caves (GH7 FW v1.8)
+# Conflict-Free Verified Executable Zero Caves (GH7 FW 1.8)
 # =============================================================================
 # D03P Cave 1: 0x11DC254C0..0x11DC264AF (4080 zero bytes; backend stubs + state)
 D03_CAVE1     = 0x11DC254C0
@@ -44,7 +44,7 @@ CTRL_DONE         = D03_CAVE3 + 0x104
 CTRL_MAGIC        = D03_CAVE3 + 0x108
 CTRL_PERSIST      = D03_CAVE3 + 0x10C
 CTRL_PARTS_LO32   = D03_CAVE3 + 0x110
-AFAI_MAGIC_VAL    = 0x41464132         # "AFA2" (v2 with D01P 4-ptr support + warm-boot auto-repatch)
+AFAI_MAGIC_VAL    = 0x41464132         # "AFA2" (state signature + warm-boot auto-repatch)
 D01_PERSIST_TBL   = D03_CAVE3 + 0x120  # 5 * 4B = 20B: 4 D01P ptr VAs (lo32) + 0 terminator
 FLUSH_TABLE       = D03_CAVE3 + 0x140  # 4 * 8B = 32B: (base_lo32, cache_lines) pairs + 0 terminator
 PATCH_TABLE       = D03_CAVE3 + 0x180  # 4 cache lines (256B = up to 31 entries + 0 terminator)
@@ -108,7 +108,7 @@ NAND_HUMAN_OFF      = 0x09D20000
 NW_SLOT1_SIZE       = 0x00160000
 VPMN_MAGIC          = 0x4E4D5056
 
-# ARM64 System / Barrier / Cache-Maintenance Opcodes (matches perfect_lenses.py)
+# ARM64 System / Barrier / Cache-Maintenance Opcodes
 ORR_X9_1G    = 0xB2600129  # orr x9, x9, #0x100000000
 ORR_X10_1G   = 0xB260014A  # orr x10, x10, #0x100000000
 DC_CVAC_X9   = 0xD50B7A29  # dc cvac, x9
@@ -225,7 +225,7 @@ def enc_mov_w(rd, rm):
 
 COND_EQ, COND_NE, COND_HS, COND_LO, COND_HI, COND_LS, COND_GE, COND_LT = 0, 1, 2, 3, 8, 9, 10, 11
 
-# Universal 1-HALFWORD HARDWARE-ATOMIC TRIGGER (100% disjoint from perfect_lenses.py!)
+# Universal 1-HALFWORD HARDWARE-ATOMIC TRIGGER (100% disjoint from atomic.py!)
 # 0x11DE14234: bl #0x11de0cba0 (0x97FFE25B) -> bl #0x11de0f080 (0x97FFEB93)
 TRIG_VA     = 0x11DE14234
 TRIG_ORIG32 = 0x97FFE25B
@@ -246,11 +246,11 @@ ANCHORS = [
     (0x11DC5BBC8, "5300805200fdff341f040071f3179f1a", "D03P ComputeRecogMode Human branch"),
     (0x11DC5BCE8, "40040054",                 "D03P SetTargetParts b.eq subject5"),
     (0x11DC5BCF4, "7fffff97",                 "D03P SetTargetParts bl ComputeRecogMode"),
-    (0x11DD75080, "e0630091",                 "D03P human_detect caller1"),
-    (0x11DD750E0, "e0630091",                 "D03P human_detect caller2"),
-    (0x11DD741A4, "e00315aaa16a40b9",         "D03P human_detect pre-publish"),
-    (0x11DD76054, "418f40f9",                 "D03P human_detect_middle_nand ldr x1"),
-    (0x11DD76060, "d8060394",                 "D03P human_detect_middle_nand bl nand_read"),
+    (0x11DD75080, "e0630091",                 "FW 1.8 detector caller1"),
+    (0x11DD750E0, "e0630091",                 "FW 1.8 detector caller2"),
+    (0x11DD741A4, "e00315aaa16a40b9",         "FW 1.8 detector pre-publish"),
+    (0x11DD76054, "418f40f9",                 "FW 1.8 model loader ldr x1"),
+    (0x11DD76060, "d8060394",                 "FW 1.8 model loader bl nand_read"),
     (0x11DE1CB80, "f353bba9f57b01a9",         "D03P read_file prologue"),
     (0x11DF651C0, "f353b8a9433c0012",         "D03P pool_alloc prologue"),
     (0x11DF656B0, "f353bea902000090",         "D03P handle_to_phys prologue"),
@@ -663,7 +663,7 @@ def build_d03_cave2():
 
 
 # =============================================================================
-# Build D03P Cave 3 @ 0x11DE0F080 (On-Camera EL1 Atomic Patcher — exact Perfect Lenses design!)
+# Build Cave 3 @ 0x11DE0F080 (On-Camera EL1 Atomic Patcher)
 # =============================================================================
 def build_d03_cave3_code():
     """Builds CAVE_ENTRY (0x11DE0F080) + D01P warm-boot auto-repatcher + CAVE_ATOMIC.
@@ -986,7 +986,7 @@ def verify_anchors_from(vals):
         got = b"".join(struct.pack("<H", vals[va + k]) for k in range(0, len(exp), 2))
         if got != exp:
             raise SystemExit(f"ABORT: Live anchor mismatch @ 0x{va:09x} ({desc}): got {got.hex()}, want {exp_hex}")
-    print(f"  [OK] All {len(ANCHORS)} live FW v1.8 anchors verified!")
+    print(f"  [OK] All {len(ANCHORS)} live FW 1.8 anchors verified!")
 
 
 
@@ -1005,6 +1005,7 @@ def default_patch_plan(nb_filename="GH7_AI.NB"):
 
 
 def run_apply(cam, nb_filename="GH7_AI.NB", verify=False):
+    cam.verify_target()
     plan = default_patch_plan(nb_filename)
     hooks = plan["atomic_hooks"]
     sentinels = [D03_CAVE1 + 0x20, D03_CAVE2, CAVE_ENTRY, CTRL_MAGIC, D09_CAVE]
@@ -1029,7 +1030,7 @@ def run_apply(cam, nb_filename="GH7_AI.NB", verify=False):
             no += 1
             print(f"  [WARN] Unexpected @ {va:#x} ({desc}): cur={v:#010x}")
     if no > 0:
-        raise RuntimeError("ABORT: Unexpected values in live DRAM (possible conflict or non-v1.8 state).")
+        raise RuntimeError("ABORT: Unexpected values in live DRAM (possible conflict or non-1.8 state).")
 
     post_ctrl_vas = [TRIG_VA, TRIG_VA + 2, CTRL_REQ, CTRL_REQ + 2, CTRL_DONE, CTRL_DONE + 2]
     post_hook_vas = sorted({va for va, _, _, _ in hooks} | {va + 2 for va, _, _, _ in hooks})
@@ -1052,26 +1053,15 @@ def run_apply(cam, nb_filename="GH7_AI.NB", verify=False):
         time.sleep(0.25)
         post = cam.read_u16_map(post_ctrl_vas + (post_hook_vas if verify else []))
     else:
-        hot_v1 = trig_cur == TRIG_TGT32 and cur_magic == 0x41464149
-        if hot_v1:
-            print("Hot-upgrading from v1 ('AFAI') -> v2 ('AFA2')...")
-            cam.write16(TRIG_VA, TRIG_ORIG32 & 0xFFFF)
-            time.sleep(0.1)
-            trig_cur = TRIG_ORIG32
-            done_before = 0
         assert trig_cur == TRIG_ORIG32, f"Unexpected trigger @ {TRIG_VA:#x}: {trig_cur:#010x}"
 
         all_hw = []
         for va, val32, _ in plan["cold_words"]:
-            if hot_v1 and not (D03_CAVE3 <= va < D03_CAVE3 + D03_CAVE3_MAX):
-                continue
             all_hw += [(va, val32 & 0xFFFF), (va + 2, (val32 >> 16) & 0xFFFF)]
 
         virgin = all(cur[s] == 0 for s in sentinels)
         if virgin:
             to_write = [(va, v) for va, v in all_hw if v != 0]
-        elif hot_v1:
-            to_write = all_hw
         else:
             existing = cam.read_u16_map([va for va, _ in all_hw])
             to_write = [(va, v) for va, v in all_hw if existing.get(va) != v]
